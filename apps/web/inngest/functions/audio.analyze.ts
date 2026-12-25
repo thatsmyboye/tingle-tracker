@@ -13,6 +13,7 @@ import { parseClaudeJsonArray } from "@/lib/parseClaudeJsonArray";
 import type {
   PredictedHeatmapBucket,
   AudioFeatureWindow,
+  AudioTriggerWindow,
   AudioAnalysisDiagnostics,
 } from "@tingle/types";
 
@@ -50,6 +51,36 @@ const AudioFeatureWindowSchema = z.array(
     zero_crossing_rate: z.number().nonnegative(),
   })
 );
+
+// Optional in the worker response: present only when the worker runs trigger detection.
+const AudioTriggerWindowSchema = z.array(
+  z.object({
+    bucket_start_ms: z.number().int().nonnegative(),
+    bucket_end_ms: z.number().int().positive(),
+    voice: z.enum(["whispering", "soft speaking"]).nullable(),
+    sounds: z.array(
+      z.object({
+        family: z.enum([
+          "tapping and scratching",
+          "rustling and handling",
+          "mouth sounds",
+          "brushing",
+          "liquid",
+        ]),
+        score: z.number().min(0).max(1),
+        coverage: z.number().min(0).max(1),
+      })
+    ),
+  })
+);
+
+type WorkerResult = {
+  features: AudioFeatureWindow[] | null;
+  triggers: AudioTriggerWindow[] | null;
+  workerOk: boolean;
+};
+
+const WORKER_FAILED: WorkerResult = { features: null, triggers: null, workerOk: false };
 
 type AudioWorkerStatus = "used" | "skipped_unconfigured" | "failed";
 
@@ -130,7 +161,7 @@ export const audioAnalyze = inngest.createFunction(
           if (isTimeout) {
             // Timeout is content-specific (video too long for worker) — retrying will hit the
             // same wall. Fall back gracefully to transcript-only analysis instead.
-            return { features: null as AudioFeatureWindow[] | null, workerOk: false as const };
+            return WORKER_FAILED;
           }
           // Network errors are transient — re-throw so Inngest retries this step.
           throw new Error(`[audio.analyze] ${msg}`);
@@ -148,10 +179,10 @@ export const audioAnalyze = inngest.createFunction(
           // 503 = YouTube bot-detection block: persistent without cookie/extractor config.
           // 4xx = permanent client error (bad payload, auth).
           // Both: fall back to transcript-only rather than burning retries.
-          return { features: null as AudioFeatureWindow[] | null, workerOk: false as const };
+          return WORKER_FAILED;
         }
 
-        const data = await res.json() as { features?: unknown };
+        const data = await res.json() as { features?: unknown; triggers?: unknown };
         const parsed = AudioFeatureWindowSchema.safeParse(data.features);
         if (!parsed.success) {
           const sample = Array.isArray(data.features)
@@ -162,15 +193,35 @@ export const audioAnalyze = inngest.createFunction(
             `received ${Array.isArray(data.features) ? (data.features as unknown[]).length : "non-array"} items, ` +
             `sample=${sample}`
           );
-          return { features: null as AudioFeatureWindow[] | null, workerOk: false as const };
+          return WORKER_FAILED;
         }
-        console.log(`[audio.analyze] worker returned ${parsed.data.length} windows for contentId=${contentId}`);
-        return { features: parsed.data as AudioFeatureWindow[], workerOk: true as const };
+
+        // Detected triggers are a bonus signal: a missing or malformed list never fails the step.
+        let triggers: AudioTriggerWindow[] | null = null;
+        if (data.triggers != null) {
+          const parsedTriggers = AudioTriggerWindowSchema.safeParse(data.triggers);
+          if (parsedTriggers.success) {
+            triggers = parsedTriggers.data;
+          } else {
+            console.error(
+              `[audio.analyze] worker trigger schema mismatch for contentId=${contentId}: ${parsedTriggers.error.message}`
+            );
+          }
+        }
+        console.log(
+          `[audio.analyze] worker returned ${parsed.data.length} windows, ` +
+          `${triggers ? triggers.length : "no"} trigger windows for contentId=${contentId}`
+        );
+        const result: WorkerResult = { features: parsed.data, triggers, workerOk: true };
+        return result;
       });
 
-      const audioFeaturesResult = audioFeatures as
-        | { features: AudioFeatureWindow[] | null; workerOk: boolean }
-        | null;
+      const audioFeaturesResult = audioFeatures as WorkerResult | null;
+
+      const audioTriggersResolved: AudioTriggerWindow[] | null =
+        audioFeaturesResult?.triggers && audioFeaturesResult.triggers.length > 0
+          ? audioFeaturesResult.triggers
+          : null;
 
       const rawFeatures: AudioFeatureWindow[] | null = audioFeaturesResult?.features ?? null;
 
@@ -207,6 +258,7 @@ export const audioAnalyze = inngest.createFunction(
           timed_segment_count: 0,
           has_audio_features: false,
           audio_feature_window_count: 0,
+          audio_trigger_window_count: 0,
           predicted_bucket_count: 0,
           raw_slug_count: 0,
           unique_raw_slug_count: 0,
@@ -247,6 +299,7 @@ export const audioAnalyze = inngest.createFunction(
           durationSeconds: contentMeta.duration_seconds ?? 0,
           availableTags: triggerTags,
           audioFeatures: audioFeaturesResolved,
+          audioTriggers: audioTriggersResolved,
         });
 
         const anthropic = getAnthropicClient();
@@ -289,6 +342,7 @@ export const audioAnalyze = inngest.createFunction(
         timed_segment_count: timedSegments?.length ?? 0,
         has_audio_features: (audioFeaturesResolved?.length ?? 0) > 0,
         audio_feature_window_count: audioFeaturesResolved?.length ?? 0,
+        audio_trigger_window_count: audioTriggersResolved?.length ?? 0,
         predicted_bucket_count: predictedBuckets.length,
         raw_slug_count: predictedBuckets.reduce((sum, b) => sum + b.dominant_trigger_slugs.length, 0),
         unique_raw_slug_count: new Set(

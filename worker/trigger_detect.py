@@ -95,6 +95,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -190,12 +191,13 @@ def stream_windows(path, size_s, hop_s, info):
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors, stdin=subprocess.DEVNULL)
         except FileNotFoundError:
             sys.exit("ffmpeg was not found on PATH. Install it, then try again.")
-        buffer, start, total = np.zeros(0, dtype=np.float32), 0, 0
+        buffer, start, total, finished = np.zeros(0, dtype=np.float32), 0, 0, False
         try:
             while True:
                 data = proc.stdout.read(hop * 4)
                 data = data[:len(data) // 4 * 4]
                 if not data:
+                    finished = True
                     break
                 block = np.frombuffer(data, dtype=np.float32)
                 total += len(block)
@@ -208,7 +210,7 @@ def stream_windows(path, size_s, hop_s, info):
                 buffer, start = buffer[hop:], start + hop
         finally:
             proc.stdout.close()
-            if proc.poll() is None and total == 0:
+            if not finished:  # the caller stopped early
                 proc.kill()
             proc.wait()
         if proc.returncode != 0:
@@ -320,8 +322,11 @@ class Scorer:
             return (audio @ self.text.T).cpu().tolist()
 
 
-def analyze(path, scorer, groups, labels, voice_names, sound_names, a):
-    """Score one file. groups maps each name to the positions of its descriptions."""
+def analyze(path, scorer, groups, labels, voice_names, sound_names, a, deadline=None):
+    """Score one file. groups maps each name to the positions of its descriptions.
+
+    deadline is an optional time.monotonic() value. Once it passes, the rest of the file is
+    left unread and the result covers only the part analyzed ("truncated": true)."""
     info = {}
     starts, sims, voiced, levels, batch = [], [], [], [], []
 
@@ -329,7 +334,11 @@ def analyze(path, scorer, groups, labels, voice_names, sound_names, a):
         sims.extend(scorer.score(batch))
         batch.clear()
 
-    for start, chunk in stream_windows(path, a.window, a.hop, info):
+    stream = stream_windows(path, a.window, a.hop, info)
+    for start, chunk in stream:
+        if deadline is not None and time.monotonic() > deadline:
+            stream.close()
+            break
         starts.append(start)
         voiced.append(voiced_fraction(chunk, SAMPLE_RATE))
         levels.append(level_db(chunk))
@@ -339,7 +348,8 @@ def analyze(path, scorer, groups, labels, voice_names, sound_names, a):
     if batch:
         flush()
     voiced = smooth(voiced)
-    duration = info["duration"]
+    truncated = "duration" not in info
+    duration = (starts[-1] + a.window if starts else 0.0) if truncated else info["duration"]
 
     def layer(row, wanted, nothing):
         """Softmax over one layer's descriptions plus its 'nothing here' descriptions."""
@@ -377,7 +387,8 @@ def analyze(path, scorer, groups, labels, voice_names, sound_names, a):
         entry["raw"] = {n: round(v, 4) for n, v in zip(labels, row)}
         timeline.append(entry)
 
-    return {"file": Path(path).name, "duration": round(duration, 2), "window": a.window, "hop": a.hop,
+    return {"file": Path(path).name, "duration": round(duration, 2), "truncated": truncated,
+            "window": a.window, "hop": a.hop,
             "threshold": a.threshold, "voice_threshold": a.voice_threshold, "voiced_cutoff": a.voiced,
             "min_match": a.min_match, "silence_db": a.silence,
             "model_scale": round(scorer.scale, 3),
@@ -468,7 +479,7 @@ def accuracy(results, truth_path, triggers, a):
     return "\n".join(lines) + "\n"
 
 
-def main():
+def build_parser():
     p = argparse.ArgumentParser(description="ASMR trigger detection prototype")
     p.add_argument("inputs", nargs="+", help="audio or video files, or folders of them")
     p.add_argument("--out", default=str(HERE / "trigger_runs"), help="where run folders are created")
@@ -488,7 +499,35 @@ def main():
     p.add_argument("--min-length", type=float, default=10.0, help="drop segments shorter than this")
     p.add_argument("--batch", type=int, default=16, help="windows per GPU batch")
     p.add_argument("--truth", help="CSV of hand labels to measure accuracy against")
-    a = p.parse_args()
+    return p
+
+
+def settings(**overrides):
+    """The default thresholds as an object, for code that calls analyze() directly."""
+    a = build_parser().parse_args(["-"])
+    for name, value in overrides.items():
+        if not hasattr(a, name):
+            raise TypeError(f"unknown setting: {name}")
+        setattr(a, name, value)
+    return a
+
+
+def prepare(model_name, sounds=None, voice=None):
+    """Load the model and embed every description once.
+    Returns (scorer, groups, labels, voice_names, sound_names) for analyze()."""
+    sounds = dict(SOUNDS) if sounds is None else sounds
+    voice = dict(VOICE) if voice is None else voice
+    groups, labels, descriptions = {}, [], []
+    for name, texts in {**voice, **sounds, **NO_VOICE, **NO_SOUND}.items():
+        texts = [texts] if isinstance(texts, str) else list(texts)
+        groups[name] = list(range(len(descriptions), len(descriptions) + len(texts)))
+        labels += [name if len(texts) == 1 else f"{name} | {t}" for t in texts]
+        descriptions += texts
+    return Scorer(model_name, descriptions), groups, labels, list(voice), list(sounds)
+
+
+def main():
+    a = build_parser().parse_args()
 
     files = []
     for item in a.inputs:
@@ -504,13 +543,7 @@ def main():
 
     sounds = json.loads(Path(a.triggers).read_text(encoding="utf-8")) if a.triggers else dict(SOUNDS)
     voice = {k: sounds.pop(k) for k in list(sounds) if k in VOICE} if a.triggers else dict(VOICE)
-    groups, labels, descriptions = {}, [], []
-    for name, texts in {**voice, **sounds, **NO_VOICE, **NO_SOUND}.items():
-        texts = [texts] if isinstance(texts, str) else list(texts)
-        groups[name] = list(range(len(descriptions), len(descriptions) + len(texts)))
-        labels += [name if len(texts) == 1 else f"{name} | {t}" for t in texts]
-        descriptions += texts
-    scorer = Scorer(a.model, descriptions)
+    scorer, groups, labels, voice_names, sound_names = prepare(a.model, sounds, voice)
 
     base = Path(os.environ.get("QUEUE_OUTPUT_DIR") or a.out)
     run_dir = free_path(base / f"{dt.datetime.now():%Y%m%d-%H%M%S}_triggers")
@@ -520,7 +553,7 @@ def main():
     for path in files:
         print(f"Analyzing {path.name} ...")
         try:
-            result = analyze(path, scorer, groups, labels, list(voice), list(sounds), a)
+            result = analyze(path, scorer, groups, labels, voice_names, sound_names, a)
         except Exception as e:
             print(f"  SKIPPED: {e}")
             continue

@@ -211,6 +211,33 @@ export interface AudioFeatureWindow {
   zero_crossing_rate: number;
 }
 
+/** Trigger families the audio worker's detection model can report */
+export type AudioTriggerFamily =
+  | "tapping and scratching"
+  | "rustling and handling"
+  | "mouth sounds"
+  | "brushing"
+  | "liquid";
+
+/**
+ * Triggers heard in a single 30-second window by the audio worker's detection model.
+ * Windows where nothing was detected are omitted. Families are broader than trigger tags;
+ * see TRIGGER_FAMILY_SLUGS in @tingle/ai for the tags each one can stand for.
+ */
+export interface AudioTriggerWindow {
+  bucket_start_ms: number;
+  bucket_end_ms: number;
+  /** Quiet voice heard in this window, if any */
+  voice: "whispering" | "soft speaking" | null;
+  sounds: {
+    family: AudioTriggerFamily;
+    /** Model score 0–1 for the strongest moment in the window */
+    score: number;
+    /** Share of the window in which the family was heard, 0–1 */
+    coverage: number;
+  }[];
+}
+
 /** One 30-second bucket in the audio-analysis predicted heatmap (sparse — only notable peaks) */
 export interface PredictedHeatmapBucket {
   bucket_start_ms: number;
@@ -233,6 +260,8 @@ export interface AudioAnalysisDiagnostics {
   timed_segment_count: number;
   has_audio_features: boolean;
   audio_feature_window_count: number;
+  /** Windows with a detected trigger; absent on rows written before trigger detection */
+  audio_trigger_window_count?: number;
   predicted_bucket_count: number;
   raw_slug_count: number;
   unique_raw_slug_count: number;

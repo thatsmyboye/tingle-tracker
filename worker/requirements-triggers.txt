@@ -1,0 +1,5 @@
+# Only for trigger detection (TRIGGER_DETECTION=1). Installed when the image is built
+# with --build-arg WITH_TRIGGERS=1. CPU build of torch; the worker has no GPU.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.4
+transformers>=4.44

@@ -33,7 +33,17 @@ RUN pip install --no-cache-dir -r requirements.txt \
     # yt-dlp; upgrading both together keeps the versions in sync as required.
     && pip install --no-cache-dir --upgrade "yt-dlp[default]"
 
-COPY main.py entrypoint.sh ./
+# Optional trigger detection (off by default; adds about 2 GB to the image).
+# Build with: fly deploy --build-arg WITH_TRIGGERS=1, then set TRIGGER_DETECTION=1.
+# The model is downloaded here so the first request does not wait for it.
+ARG WITH_TRIGGERS=0
+COPY requirements-triggers.txt .
+RUN if [ "$WITH_TRIGGERS" = "1" ]; then \
+        pip install --no-cache-dir -r requirements-triggers.txt \
+        && python -c "from transformers import ClapModel, ClapProcessor; n='laion/larger_clap_general'; ClapModel.from_pretrained(n); ClapProcessor.from_pretrained(n)"; \
+    fi
+
+COPY main.py triggers.py trigger_detect.py entrypoint.sh ./
 RUN chmod +x entrypoint.sh
 
 EXPOSE 8000

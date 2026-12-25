@@ -11,6 +11,7 @@ export {
 } from "./prompts/content-listener-profile";
 export {
   buildAudioHeatmapPredictionPrompt,
+  TRIGGER_FAMILY_SLUGS,
   type AudioHeatmapPredictionInput,
 } from "./prompts/audio-heatmap-prediction";
 export {

@@ -4,6 +4,7 @@ import tempfile
 import subprocess
 import math
 import logging
+import time
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +13,8 @@ import soundfile as sf
 import uvicorn
 from fastapi import FastAPI, HTTPException, Header
 from pydantic import BaseModel, Field
+
+import triggers as trigger_detection
 
 WORKER_SECRET = os.environ.get("AUDIO_WORKER_SECRET", "")
 
@@ -68,6 +71,10 @@ def _resolve_cookies_file() -> str:
 
 
 WINDOW_SECONDS = 30
+
+# The web app stops waiting for /extract after 285 s. Trigger detection runs last and
+# gives up at this many seconds into the request, returning whatever it has covered.
+REQUEST_BUDGET_SECONDS = float(os.environ.get("TRIGGER_REQUEST_BUDGET_SECONDS", "240"))
 SR = 22050  # librosa default — 22.05 kHz mono
 
 # YouTube video IDs are always 11 characters from [A-Za-z0-9_-].
@@ -99,6 +106,7 @@ def extract_audio_features(
     if WORKER_SECRET and x_worker_secret != WORKER_SECRET:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
+    request_started = time.monotonic()
     url = f"https://www.youtube.com/watch?v={body.youtube_video_id}"
 
     # Re-resolve cookies on every request so a newly-set YT_DLP_COOKIES_B64
@@ -173,12 +181,24 @@ def extract_audio_features(
         audio_path = str(wav_files[0])
         features = _extract_features_chunked(audio_path, body.duration_seconds)
 
+        # Optional: which trigger families are heard in each 30-second bucket.
+        # None when TRIGGER_DETECTION is off or detection failed; features are unaffected.
+        detected = trigger_detection.detect(
+            audio_path, deadline=request_started + REQUEST_BUDGET_SECONDS
+        )
+
     log.info(
-        "extraction complete windows=%d youtube_video_id=%s",
+        "extraction complete windows=%d trigger_buckets=%s triggers_truncated=%s youtube_video_id=%s",
         len(features),
+        len(detected["buckets"]) if detected else "off",
+        detected["truncated"] if detected else "n/a",
         body.youtube_video_id,
     )
-    return {"features": features}
+    return {
+        "features": features,
+        "triggers": detected["buckets"] if detected else None,
+        "triggers_truncated": detected["truncated"] if detected else False,
+    }
 
 
 def _yt_dlp_command(output_template: str, url: str, cookies_file: str = "") -> list[str]:
